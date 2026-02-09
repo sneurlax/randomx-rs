@@ -58,6 +58,10 @@ impl PureCache {
         &self.memory
     }
 
+    pub(crate) fn memory_bytes_ref(&self) -> &[u8] {
+        self.memory.as_le_bytes()
+    }
+
     pub(crate) fn memory_bytes(&self) -> Vec<u8> {
         self.memory.to_le_bytes()
     }

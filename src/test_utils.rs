@@ -20,7 +20,10 @@
 // WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-use crate::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
+use crate::{
+    oracle::{native_hash, RandomXOracleMode},
+    RandomXBackend, RandomXCache, RandomXDataset, RandomXFlag, RandomXVM,
+};
 
 /// Fuzzing:
 /// - `pub fn randomx_alloc_cache`
@@ -60,7 +63,11 @@ pub fn fuzz_randomx_alloc_cache(data: Vec<u8>) -> bool {
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 
 pub fn fuzz_randomx_create_vm_with_cache_only(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         if let Ok(mut vm) = RandomXVM::new(flags, Some(cache.clone()), None) {
             let _unused = vm.reinit_cache(cache);
@@ -86,7 +93,11 @@ pub fn fuzz_randomx_create_vm_with_cache_only(data: Vec<u8>) -> bool {
 /// - `pub fn randomx_get_dataset_memory`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_create_vm_with_cache_and_dataset(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         let start = if data.is_empty() { 0u32 } else { u32::from(data[0] % 3) };
         if let Ok(dataset) = RandomXDataset::new(flags, cache.clone(), start) {
@@ -102,7 +113,7 @@ pub fn fuzz_randomx_create_vm_with_cache_and_dataset(data: Vec<u8>) -> bool {
     true
 }
 
-// Helper function to calculate hashes
+// Shared hash driver for fuzz targets.
 fn calculate_hashes(hash_data: &[u8], vm: &mut RandomXVM, iterations: u8) {
     let mut hash_data = hash_data.to_vec();
     for _ in 0..iterations {
@@ -143,7 +154,11 @@ fn calculate_hashes(hash_data: &[u8], vm: &mut RandomXVM, iterations: u8) {
 /// - `pub fn randomx_release_cache`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_vm_calculate_hash_with_cache_only(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         let vm = RandomXVM::new(flags, Some(cache), None);
         if let Ok(mut vm) = vm {
@@ -172,7 +187,11 @@ pub fn fuzz_randomx_vm_calculate_hash_with_cache_only(data: Vec<u8>) -> bool {
 /// - `pub fn randomx_release_dataset`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_vm_calculate_hash_with_cache_and_dataset(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         if let Ok(dataset) = RandomXDataset::new(flags, cache.clone(), 0) {
             let vm = RandomXVM::new(flags, Some(cache), Some(dataset.clone()));
@@ -184,16 +203,96 @@ pub fn fuzz_randomx_vm_calculate_hash_with_cache_and_dataset(data: Vec<u8>) -> b
     true
 }
 
+/// Fuzz target for native and pure light-mode hashing.
+#[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
+pub fn fuzz_randomx_pure_vs_native_light_hash(data: Vec<u8>) -> bool {
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
+
+    let split = usize::from(data.first().copied().unwrap_or(0) % 16).min(data.len().saturating_sub(1));
+    let (key, input) = data.split_at(split);
+    let key = if key.is_empty() { b"Key".as_slice() } else { key };
+    let input = if input.is_empty() { b"Input".as_slice() } else { input };
+
+    let pure_cache = match RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key) {
+        Ok(cache) => cache,
+        Err(_) => return true,
+    };
+    let pure_vm = match RandomXVM::new_with_backend(RandomXBackend::PureRust, flags, Some(pure_cache), None) {
+        Ok(vm) => vm,
+        Err(_) => return true,
+    };
+
+    match (
+        pure_vm.calculate_hash(input),
+        native_hash(flags, key, input, RandomXOracleMode::Light),
+    ) {
+        (Ok(pure), Ok(native)) => pure == native,
+        _ => true,
+    }
+}
+
+/// Fuzz target for native and pure light-mode hash sets.
+#[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
+pub fn fuzz_randomx_pure_vs_native_light_hash_set(data: Vec<u8>) -> bool {
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
+
+    let split = usize::from(data.first().copied().unwrap_or(0) % 16).min(data.len().saturating_sub(1));
+    let (key, input) = data.split_at(split);
+    let key = if key.is_empty() { b"Key".as_slice() } else { key };
+    let input = if input.is_empty() { b"Input".as_slice() } else { input };
+
+    let pure_cache = match RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key) {
+        Ok(cache) => cache,
+        Err(_) => return true,
+    };
+    let pure_vm = match RandomXVM::new_with_backend(RandomXBackend::PureRust, flags, Some(pure_cache), None) {
+        Ok(vm) => vm,
+        Err(_) => return true,
+    };
+
+    let mut rotated = input.to_vec();
+    let mut inputs = Vec::with_capacity(4);
+    inputs.push(rotated.clone());
+    for _ in 0..3 {
+        if let Some(last) = rotated.pop() {
+            rotated.insert(0, last);
+        }
+        inputs.push(rotated.clone());
+    }
+    let input_refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
+    let pure = match pure_vm.calculate_hash_set(&input_refs) {
+        Ok(hashes) => hashes,
+        Err(_) => return true,
+    };
+    let native = input_refs
+        .iter()
+        .map(|current| native_hash(flags, key, current, RandomXOracleMode::Light))
+        .collect::<Result<Vec<_>, _>>();
+
+    match native {
+        Ok(expected) => pure == expected,
+        Err(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use quickcheck::QuickCheck;
 
     use crate::test_utils::{
-        fuzz_randomx_alloc_cache,
-        fuzz_randomx_create_vm_with_cache_and_dataset,
-        fuzz_randomx_create_vm_with_cache_only,
-        fuzz_randomx_vm_calculate_hash_with_cache_and_dataset,
-        fuzz_randomx_vm_calculate_hash_with_cache_only,
+        fuzz_randomx_alloc_cache, fuzz_randomx_create_vm_with_cache_and_dataset,
+        fuzz_randomx_create_vm_with_cache_only, fuzz_randomx_pure_vs_native_light_hash,
+        fuzz_randomx_pure_vs_native_light_hash_set,
+        fuzz_randomx_vm_calculate_hash_with_cache_and_dataset, fuzz_randomx_vm_calculate_hash_with_cache_only,
     };
 
     #[test]
@@ -249,5 +348,27 @@ mod tests {
             .tests(TESTS)
             .max_tests(TESTS)
             .quickcheck(fuzz_randomx_vm_calculate_hash_with_cache_and_dataset as fn(Vec<u8>) -> bool);
+    }
+
+    #[test]
+    fn test_fuzz_randomx_pure_vs_native_light_hash() {
+        fuzz_randomx_pure_vs_native_light_hash(vec![]);
+        const TESTS: u64 = 3;
+        QuickCheck::new()
+            .min_tests_passed(TESTS)
+            .tests(TESTS)
+            .max_tests(TESTS)
+            .quickcheck(fuzz_randomx_pure_vs_native_light_hash as fn(Vec<u8>) -> bool);
+    }
+
+    #[test]
+    fn test_fuzz_randomx_pure_vs_native_light_hash_set() {
+        fuzz_randomx_pure_vs_native_light_hash_set(vec![]);
+        const TESTS: u64 = 3;
+        QuickCheck::new()
+            .min_tests_passed(TESTS)
+            .tests(TESTS)
+            .max_tests(TESTS)
+            .quickcheck(fuzz_randomx_pure_vs_native_light_hash_set as fn(Vec<u8>) -> bool);
     }
 }

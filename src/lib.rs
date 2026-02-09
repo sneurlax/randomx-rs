@@ -34,41 +34,27 @@
 //!
 //! [RandomX github repo]: <https://github.com/tevador/RandomX>
 //! [design document]: <https://github.com/tevador/RandomX/blob/master/doc/design.md>
+mod backend;
 mod bindings;
-/// Test utilities for fuzzing
+pub mod oracle;
+mod pure;
+/// Test utilities for fuzzing.
 pub mod test_utils;
 
-use std::{convert::TryFrom, num::TryFromIntError, ptr, sync::Arc};
+use std::{num::TryFromIntError, sync::Arc};
 
-use bindings::{
-    randomx_alloc_cache,
-    randomx_alloc_dataset,
-    randomx_cache,
-    randomx_calculate_hash,
-    randomx_create_vm,
-    randomx_dataset,
-    randomx_dataset_item_count,
-    randomx_destroy_vm,
-    randomx_get_dataset_memory,
-    randomx_init_cache,
-    randomx_init_dataset,
-    randomx_release_cache,
-    randomx_release_dataset,
-    randomx_vm,
-    randomx_vm_set_cache,
-    randomx_vm_set_dataset,
-    RANDOMX_HASH_SIZE,
+pub use backend::RandomXBackend;
+use backend::{
+    NativeCacheHandle, NativeDatasetHandle, NativeVmHandle, PureCacheHandle, PureDatasetHandle, PureVmHandle,
 };
+pub use bindings::{RANDOMX_DATASET_ITEM_SIZE, RANDOMX_HASH_SIZE};
 use bitflags::bitflags;
-use libc::{c_ulong, c_void};
 use thiserror::Error;
 
-use crate::bindings::{
-    randomx_calculate_hash_first,
-    randomx_calculate_hash_last,
-    randomx_calculate_hash_next,
-    randomx_get_flags,
-};
+use crate::bindings::randomx_get_flags;
+
+/// The number of bytes in the internal cache buffer returned by `randomx_get_cache_memory`.
+pub const RANDOMX_CACHE_SIZE_BYTES: usize = 262_144 * 1024;
 
 bitflags! {
     /// RandomX Flags are used to configure the library.
@@ -92,6 +78,8 @@ bitflags! {
         const FLAG_ARGON2_AVX2  = 0b0100_0000;
         /// Optimize Argon2 for CPUs without the AVX2 or SSSE3 instruction sets.
         const FLAG_ARGON2       = 0b0110_0000;
+        /// Enable the RandomX v2 algorithm.
+        const FLAG_V2           = 0b1000_0000;
     }
 }
 
@@ -123,6 +111,13 @@ impl Default for RandomXFlag {
 pub enum RandomXError {
     #[error("Problem creating the RandomX object: {0}")]
     CreationError(String),
+    #[error("Problem with backend selection: {0}")]
+    BackendConfigError(String),
+    #[error("{backend} backend does not support {capability} yet")]
+    BackendUnavailable {
+        backend: RandomXBackend,
+        capability: &'static str,
+    },
     #[error("Problem with configuration flags: {0}")]
     FlagConfigError(String),
     #[error("Problem with parameters supplied: {0}")]
@@ -133,32 +128,22 @@ pub enum RandomXError {
     Other(String),
 }
 
-#[derive(Debug)]
-struct RandomXCacheInner {
-    cache_ptr: *mut randomx_cache,
-}
-
-unsafe impl Send for RandomXCacheInner {}
-unsafe impl Sync for RandomXCacheInner {}
-
-impl Drop for RandomXCacheInner {
-    /// De-allocates memory for the `cache` object
-    fn drop(&mut self) {
-        unsafe {
-            randomx_release_cache(self.cache_ptr);
-        }
-    }
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+enum RandomXCacheInner {
+    Native(Arc<NativeCacheHandle>),
+    Pure(Arc<PureCacheHandle>),
 }
 
 #[derive(Debug, Clone)]
 /// The Cache is used for light verification and Dataset construction.
 pub struct RandomXCache {
+    backend: RandomXBackend,
     inner: Arc<RandomXCacheInner>,
 }
 
 impl RandomXCache {
-    /// Creates and alllcates memory for a new cache object, and initializes it with
-    /// the key value.
+    /// Creates a cache and initializes it with `key`.
     ///
     /// `flags` is any combination of the following two flags:
     /// * FLAG_LARGE_PAGES
@@ -170,49 +155,80 @@ impl RandomXCache {
     ///
     /// `key` is a sequence of u8 used to initialize SuperScalarHash.
     pub fn new(flags: RandomXFlag, key: &[u8]) -> Result<RandomXCache, RandomXError> {
+        Self::new_with_backend(RandomXBackend::Native, flags, key)
+    }
+
+    /// Creates a cache for the selected backend.
+    pub fn new_with_backend(
+        backend: RandomXBackend,
+        flags: RandomXFlag,
+        key: &[u8],
+    ) -> Result<RandomXCache, RandomXError> {
         if key.is_empty() {
-            Err(RandomXError::ParameterError("key is empty".to_string()))
-        } else {
-            let cache_ptr = unsafe { randomx_alloc_cache(flags.bits) };
-            if cache_ptr.is_null() {
-                Err(RandomXError::CreationError("Could not allocate cache".to_string()))
-            } else {
-                let inner = RandomXCacheInner { cache_ptr };
-                let result = RandomXCache { inner: Arc::new(inner) };
-                let key_ptr = key.as_ptr() as *mut c_void;
-                let key_size = key.len();
-                unsafe {
-                    randomx_init_cache(result.inner.cache_ptr, key_ptr, key_size);
-                }
-                Ok(result)
-            }
+            return Err(RandomXError::ParameterError("key is empty".to_string()));
         }
+
+        let inner = match backend {
+            RandomXBackend::Native => RandomXCacheInner::Native(Arc::new(NativeCacheHandle::new(flags, key)?)),
+            RandomXBackend::PureRust => RandomXCacheInner::Pure(Arc::new(PureCacheHandle::new(flags, key)?)),
+        };
+
+        Ok(RandomXCache {
+            backend,
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Returns the backend that owns this cache.
+    pub fn backend(&self) -> RandomXBackend {
+        self.backend
+    }
+
+    fn native_handle(&self, operation: &str) -> Result<&Arc<NativeCacheHandle>, RandomXError> {
+        match self.inner.as_ref() {
+            RandomXCacheInner::Native(handle) => Ok(handle),
+            RandomXCacheInner::Pure(_) => Err(RandomXError::BackendConfigError(format!(
+                "{operation} requires native cache access, but cache uses {} backend",
+                self.backend
+            ))),
+        }
+    }
+
+    fn pure_handle(&self, operation: &str) -> Result<&Arc<PureCacheHandle>, RandomXError> {
+        match self.inner.as_ref() {
+            RandomXCacheInner::Pure(handle) => Ok(handle),
+            RandomXCacheInner::Native(_) => Err(RandomXError::BackendConfigError(format!(
+                "{operation} requires pure cache access, but cache uses {} backend",
+                self.backend
+            ))),
+        }
+    }
+
+    /// Returns the internal cache memory as a borrowed byte slice.
+    pub fn memory(&self) -> Result<&[u8], RandomXError> {
+        match self.inner.as_ref() {
+            RandomXCacheInner::Native(handle) => handle.memory(),
+            RandomXCacheInner::Pure(handle) => Ok(handle.memory()),
+        }
+    }
+
+    /// Returns a copy of the internal cache memory.
+    pub fn get_data(&self) -> Result<Vec<u8>, RandomXError> {
+        Ok(self.memory()?.to_vec())
     }
 }
 
-#[derive(Debug)]
-struct RandomXDatasetInner {
-    dataset_ptr: *mut randomx_dataset,
-    dataset_count: u32,
-    #[allow(dead_code)]
-    cache: RandomXCache,
-}
-
-unsafe impl Send for RandomXDatasetInner {}
-unsafe impl Sync for RandomXDatasetInner {}
-
-impl Drop for RandomXDatasetInner {
-    /// De-allocates memory for the `dataset` object.
-    fn drop(&mut self) {
-        unsafe {
-            randomx_release_dataset(self.dataset_ptr);
-        }
-    }
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+enum RandomXDatasetInner {
+    Native(Arc<NativeDatasetHandle>),
+    Pure(Arc<PureDatasetHandle>),
 }
 
 #[derive(Debug, Clone)]
 /// The Dataset is a read-only memory structure that is used during VM program execution.
 pub struct RandomXDataset {
+    backend: RandomXBackend,
     inner: Arc<RandomXDatasetInner>,
 }
 
@@ -229,88 +245,116 @@ impl RandomXDataset {
     // Conversions may be lossy on Windows or Linux
     #[allow(clippy::useless_conversion)]
     pub fn new(flags: RandomXFlag, cache: RandomXCache, start: u32) -> Result<RandomXDataset, RandomXError> {
-        let item_count = RandomXDataset::count()
-            .map_err(|e| RandomXError::CreationError(format!("Could not get dataset count: {e:?}")))?;
+        let backend = cache.backend();
+        Self::new_with_backend(backend, flags, cache, start)
+    }
 
-        let test = unsafe { randomx_alloc_dataset(flags.bits) };
-        if test.is_null() {
-            Err(RandomXError::CreationError("Could not allocate dataset".to_string()))
-        } else {
-            let inner = RandomXDatasetInner {
-                dataset_ptr: test,
-                dataset_count: item_count,
-                cache,
-            };
-            let result = RandomXDataset { inner: Arc::new(inner) };
-
-            if start < item_count {
-                unsafe {
-                    randomx_init_dataset(
-                        result.inner.dataset_ptr,
-                        result.inner.cache.inner.cache_ptr,
-                        c_ulong::from(start),
-                        c_ulong::from(item_count),
-                    );
-                }
-                Ok(result)
-            } else {
-                Err(RandomXError::CreationError(format!(
-                    "start must be less than item_count: start: {start}, item_count: {item_count}",
-                )))
-            }
+    /// Creates a dataset for the selected backend.
+    pub fn new_with_backend(
+        backend: RandomXBackend,
+        flags: RandomXFlag,
+        cache: RandomXCache,
+        start: u32,
+    ) -> Result<RandomXDataset, RandomXError> {
+        if cache.backend() != backend {
+            return Err(RandomXError::BackendConfigError(format!(
+                "dataset creation requested {} backend, but cache uses {} backend",
+                backend,
+                cache.backend()
+            )));
         }
+
+        let inner = match backend {
+            RandomXBackend::Native => RandomXDatasetInner::Native(Arc::new(NativeDatasetHandle::new(
+                flags,
+                Arc::clone(cache.native_handle("dataset creation")?),
+                start,
+            )?)),
+            RandomXBackend::PureRust => RandomXDatasetInner::Pure(Arc::new(PureDatasetHandle::new(
+                Arc::clone(cache.pure_handle("dataset creation")?),
+                start,
+            )?)),
+        };
+
+        Ok(RandomXDataset {
+            backend,
+            inner: Arc::new(inner),
+        })
     }
 
     /// Returns the number of items in the `dataset` or an error on failure.
     pub fn count() -> Result<u32, RandomXError> {
-        match unsafe { randomx_dataset_item_count() } {
-            0 => Err(RandomXError::Other("Dataset item count was 0".to_string())),
-            x => {
-                // This weirdness brought to you by c_ulong being different on Windows and Linux
-                #[cfg(target_os = "windows")]
-                return Ok(x);
-                #[cfg(not(target_os = "windows"))]
-                return Ok(u32::try_from(x)?);
-            },
+        NativeDatasetHandle::item_count()
+    }
+
+    /// Returns the backend that owns this dataset.
+    pub fn backend(&self) -> RandomXBackend {
+        self.backend
+    }
+
+    fn native_handle(&self, operation: &str) -> Result<&Arc<NativeDatasetHandle>, RandomXError> {
+        match self.inner.as_ref() {
+            RandomXDatasetInner::Native(handle) => Ok(handle),
+            RandomXDatasetInner::Pure(_) => Err(RandomXError::BackendConfigError(format!(
+                "{operation} requires native dataset access, but dataset uses {} backend",
+                self.backend
+            ))),
+        }
+    }
+
+    fn pure_handle(&self, operation: &str) -> Result<&Arc<PureDatasetHandle>, RandomXError> {
+        match self.inner.as_ref() {
+            RandomXDatasetInner::Pure(handle) => Ok(handle),
+            RandomXDatasetInner::Native(_) => Err(RandomXError::BackendConfigError(format!(
+                "{operation} requires pure dataset access, but dataset uses {} backend",
+                self.backend
+            ))),
         }
     }
 
     /// Returns the values of the internal memory buffer of the `dataset` or an error on failure.
     pub fn get_data(&self) -> Result<Vec<u8>, RandomXError> {
-        let memory = unsafe { randomx_get_dataset_memory(self.inner.dataset_ptr) };
-        if memory.is_null() {
-            Err(RandomXError::Other("Could not get dataset memory".into()))
-        } else {
-            let count = usize::try_from(self.inner.dataset_count)?;
-            let mut result: Vec<u8> = vec![0u8; count];
-            let n = usize::try_from(self.inner.dataset_count)?;
-            unsafe {
-                libc::memcpy(result.as_mut_ptr() as *mut c_void, memory, n);
-            }
-            Ok(result)
+        match self.inner.as_ref() {
+            RandomXDatasetInner::Native(handle) => Ok(handle.memory()?.to_vec()),
+            RandomXDatasetInner::Pure(handle) => Ok(handle.memory().to_vec()),
         }
     }
+
+    /// Returns the internal dataset memory as a borrowed byte slice.
+    pub fn memory(&self) -> Result<&[u8], RandomXError> {
+        match self.inner.as_ref() {
+            RandomXDatasetInner::Native(handle) => handle.memory(),
+            RandomXDatasetInner::Pure(handle) => Ok(handle.memory()),
+        }
+    }
+
+    /// Returns a copy of a selected item range from the dataset.
+    pub fn item_range(&self, start_item: u32, item_count: u32) -> Result<Vec<u8>, RandomXError> {
+        match self.inner.as_ref() {
+            RandomXDatasetInner::Native(handle) => handle.item_range(start_item, item_count),
+            RandomXDatasetInner::Pure(handle) => handle.item_range(start_item, item_count),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum RandomXVMInner {
+    Native(NativeVmHandle),
+    Pure(PureVmHandle),
 }
 
 #[derive(Debug)]
 /// The RandomX Virtual Machine (VM) is a complex instruction set computer that executes generated programs.
 pub struct RandomXVM {
     flags: RandomXFlag,
-    vm: *mut randomx_vm,
+    backend: RandomXBackend,
+    inner: RandomXVMInner,
     linked_cache: Option<RandomXCache>,
     linked_dataset: Option<RandomXDataset>,
 }
 
 unsafe impl Send for RandomXVM {}
-
-impl Drop for RandomXVM {
-    /// De-allocates memory for the `VM` object.
-    fn drop(&mut self) {
-        unsafe {
-            randomx_destroy_vm(self.vm);
-        }
-    }
-}
 
 impl RandomXVM {
     /// Creates a new `VM` and initializes it, error on failure.
@@ -321,6 +365,7 @@ impl RandomXVM {
     /// * FLAG_FULL_MEM
     /// * FLAG_JIT
     /// * FLAG_SECURE
+    /// * FLAG_V2
     ///
     /// Or
     ///
@@ -334,6 +379,35 @@ impl RandomXVM {
         cache: Option<RandomXCache>,
         dataset: Option<RandomXDataset>,
     ) -> Result<RandomXVM, RandomXError> {
+        let backend = infer_vm_backend(cache.as_ref(), dataset.as_ref())?;
+        Self::new_with_backend(backend, flags, cache, dataset)
+    }
+
+    /// Creates a new VM for the selected backend.
+    pub fn new_with_backend(
+        backend: RandomXBackend,
+        flags: RandomXFlag,
+        cache: Option<RandomXCache>,
+        dataset: Option<RandomXDataset>,
+    ) -> Result<RandomXVM, RandomXError> {
+        if let Some(cache_ref) = cache.as_ref() {
+            if cache_ref.backend() != backend {
+                return Err(RandomXError::BackendConfigError(format!(
+                    "VM creation requested {} backend, but cache uses {} backend",
+                    backend,
+                    cache_ref.backend()
+                )));
+            }
+        }
+        if let Some(dataset_ref) = dataset.as_ref() {
+            if dataset_ref.backend() != backend {
+                return Err(RandomXError::BackendConfigError(format!(
+                    "VM creation requested {} backend, but dataset uses {} backend",
+                    backend,
+                    dataset_ref.backend()
+                )));
+            }
+        }
         let is_full_mem = flags.contains(RandomXFlag::FLAG_FULL_MEM);
         match (cache, dataset) {
             (None, None) => Err(RandomXError::CreationError("Failed to allocate VM".to_string())),
@@ -344,23 +418,54 @@ impl RandomXVM {
                 "No dataset and FLAG_FULL_MEM set".to_string(),
             )),
             (cache, dataset) => {
-                let cache_ptr = cache
-                    .as_ref()
-                    .map(|stash| stash.inner.cache_ptr)
-                    .unwrap_or_else(ptr::null_mut);
-                let dataset_ptr = dataset
-                    .as_ref()
-                    .map(|data| data.inner.dataset_ptr)
-                    .unwrap_or_else(ptr::null_mut);
-                let vm = unsafe { randomx_create_vm(flags.bits, cache_ptr, dataset_ptr) };
+                let inner = match backend {
+                    RandomXBackend::Native => {
+                        let cache_handle = cache
+                            .as_ref()
+                            .map(|cache_ref| cache_ref.native_handle("VM creation"))
+                            .transpose()?
+                            .map(Arc::clone);
+                        let dataset_handle = dataset
+                            .as_ref()
+                            .map(|dataset_ref| dataset_ref.native_handle("VM creation"))
+                            .transpose()?
+                            .map(Arc::clone);
+
+                        RandomXVMInner::Native(NativeVmHandle::new(
+                            flags,
+                            cache_handle.as_deref(),
+                            dataset_handle.as_deref(),
+                        )?)
+                    },
+                    RandomXBackend::PureRust => {
+                        let cache_handle = cache
+                            .as_ref()
+                            .map(|cache_ref| cache_ref.pure_handle("VM creation"))
+                            .transpose()?
+                            .map(Arc::clone);
+                        let dataset_handle = dataset
+                            .as_ref()
+                            .map(|dataset_ref| dataset_ref.pure_handle("VM creation"))
+                            .transpose()?
+                            .map(Arc::clone);
+                        RandomXVMInner::Pure(PureVmHandle::new(flags, cache_handle, dataset_handle)?)
+                    },
+                };
+
                 Ok(RandomXVM {
-                    vm,
                     flags,
+                    backend,
+                    inner,
                     linked_cache: cache,
                     linked_dataset: dataset,
                 })
             },
         }
+    }
+
+    /// Returns the backend that owns this VM.
+    pub fn backend(&self) -> RandomXBackend {
+        self.backend
     }
 
     /// Re-initializes the `VM` with a new cache that was initialised without
@@ -370,9 +475,22 @@ impl RandomXVM {
             Err(RandomXError::FlagConfigError(
                 "Cannot reinit cache with FLAG_FULL_MEM set".to_string(),
             ))
+        } else if cache.backend() != self.backend {
+            Err(RandomXError::BackendConfigError(format!(
+                "VM uses {} backend, but cache uses {} backend",
+                self.backend,
+                cache.backend()
+            )))
         } else {
-            unsafe {
-                randomx_vm_set_cache(self.vm, cache.inner.cache_ptr);
+            match &mut self.inner {
+                RandomXVMInner::Native(vm) => {
+                    let cache_handle = Arc::clone(cache.native_handle("VM cache rebinding")?);
+                    vm.set_cache(&cache_handle);
+                },
+                RandomXVMInner::Pure(vm) => {
+                    let cache_handle = Arc::clone(cache.pure_handle("VM cache rebinding")?);
+                    vm.set_cache(cache_handle);
+                },
             }
             self.linked_cache = Some(cache);
             Ok(())
@@ -383,8 +501,22 @@ impl RandomXVM {
     /// RandomXFlag::FLAG_FULL_MEM.
     pub fn reinit_dataset(&mut self, dataset: RandomXDataset) -> Result<(), RandomXError> {
         if self.flags.contains(RandomXFlag::FLAG_FULL_MEM) {
-            unsafe {
-                randomx_vm_set_dataset(self.vm, dataset.inner.dataset_ptr);
+            if dataset.backend() != self.backend {
+                return Err(RandomXError::BackendConfigError(format!(
+                    "VM uses {} backend, but dataset uses {} backend",
+                    self.backend,
+                    dataset.backend()
+                )));
+            }
+            match &mut self.inner {
+                RandomXVMInner::Native(vm) => {
+                    let dataset_handle = Arc::clone(dataset.native_handle("VM dataset rebinding")?);
+                    vm.set_dataset(&dataset_handle);
+                },
+                RandomXVMInner::Pure(vm) => {
+                    let dataset_handle = Arc::clone(dataset.pure_handle("VM dataset rebinding")?);
+                    vm.set_dataset(dataset_handle);
+                },
             }
             self.linked_dataset = Some(dataset);
             Ok(())
@@ -400,22 +532,12 @@ impl RandomXVM {
     /// `input` is a sequence of u8 to be hashed.
     pub fn calculate_hash(&self, input: &[u8]) -> Result<Vec<u8>, RandomXError> {
         if input.is_empty() {
-            Err(RandomXError::ParameterError("input was empty".to_string()))
-        } else {
-            let size_input = input.len();
-            let input_ptr = input.as_ptr() as *mut c_void;
-            let arr = [0; RANDOMX_HASH_SIZE as usize];
-            let output_ptr = arr.as_ptr() as *mut c_void;
-            unsafe {
-                randomx_calculate_hash(self.vm, input_ptr, size_input, output_ptr);
-            }
-            // if this failed, arr should still be empty
-            if arr == [0; RANDOMX_HASH_SIZE as usize] {
-                Err(RandomXError::Other("RandomX calculated hash was empty".to_string()))
-            } else {
-                let result = arr.to_vec();
-                Ok(result)
-            }
+            return Err(RandomXError::ParameterError("input was empty".to_string()));
+        }
+
+        match &self.inner {
+            RandomXVMInner::Native(vm) => Ok(vm.calculate_hash(input).to_vec()),
+            RandomXVMInner::Pure(vm) => Ok(vm.calculate_hash(input)?.to_vec()),
         }
     }
 
@@ -425,75 +547,86 @@ impl RandomXVM {
     #[allow(clippy::needless_range_loop)] // Range loop is not only for indexing `input`
     pub fn calculate_hash_set(&self, input: &[&[u8]]) -> Result<Vec<Vec<u8>>, RandomXError> {
         if input.is_empty() {
-            // Empty set
             return Err(RandomXError::ParameterError("input was empty".to_string()));
         }
 
-        let mut result = Vec::new();
-        // For single input
         if input.len() == 1 {
-            let hash = self.calculate_hash(input[0])?;
-            result.push(hash);
-            return Ok(result);
+            return Ok(vec![self.calculate_hash(input[0])?]);
         }
 
-        // For multiple inputs
-        let mut output_ptr: *mut c_void = ptr::null_mut();
-        let arr = [0; RANDOMX_HASH_SIZE as usize];
+        match &self.inner {
+            RandomXVMInner::Native(vm) => {
+                let mut result = Vec::with_capacity(input.len());
 
-        // Not len() as last iteration assigns final hash
-        let iterations = input.len() + 1;
-        for i in 0..iterations {
-            if i == iterations - 1 {
-                // For last iteration
-                unsafe {
-                    randomx_calculate_hash_last(self.vm, output_ptr);
-                }
-            } else {
-                if input[i].is_empty() {
-                    // Stop calculations
-                    if arr != [0; RANDOMX_HASH_SIZE as usize] {
-                        // Complete what was started
-                        unsafe {
-                            randomx_calculate_hash_last(self.vm, output_ptr);
+                for (index, current) in input.iter().enumerate() {
+                    if current.is_empty() {
+                        if index > 0 {
+                            let mut completed = [0u8; RANDOMX_HASH_SIZE as usize];
+                            vm.calculate_hash_last(&mut completed);
                         }
+                        return Err(RandomXError::ParameterError("input was empty".to_string()));
                     }
-                    return Err(RandomXError::ParameterError("input was empty".to_string()));
-                };
-                let size_input = input[i].len();
-                let input_ptr = input[i].as_ptr() as *mut c_void;
-                output_ptr = arr.as_ptr() as *mut c_void;
-                if i == 0 {
-                    // For first iteration
-                    unsafe {
-                        randomx_calculate_hash_first(self.vm, input_ptr, size_input);
-                    }
-                } else {
-                    unsafe {
-                        // For every other iteration
-                        randomx_calculate_hash_next(self.vm, input_ptr, size_input, output_ptr);
-                    }
-                }
-            }
 
-            if i != 0 {
-                // First hash is only available in 2nd iteration
-                if arr == [0; RANDOMX_HASH_SIZE as usize] {
-                    return Err(RandomXError::Other("RandomX hash was zero".to_string()));
+                    if index == 0 {
+                        vm.calculate_hash_first(current);
+                    } else {
+                        let mut output = [0u8; RANDOMX_HASH_SIZE as usize];
+                        vm.calculate_hash_next(current, &mut output);
+                        result.push(output.to_vec());
+                    }
                 }
-                let output: Vec<u8> = arr.to_vec();
-                result.push(output);
-            }
+
+                let mut output = [0u8; RANDOMX_HASH_SIZE as usize];
+                vm.calculate_hash_last(&mut output);
+                result.push(output.to_vec());
+                Ok(result)
+            },
+            RandomXVMInner::Pure(_) => {
+                let mut result = Vec::with_capacity(input.len());
+                for current in input {
+                    result.push(self.calculate_hash(current)?);
+                }
+                Ok(result)
+            },
         }
-        Ok(result)
+    }
+}
+
+fn infer_vm_backend(
+    cache: Option<&RandomXCache>,
+    dataset: Option<&RandomXDataset>,
+) -> Result<RandomXBackend, RandomXError> {
+    match (cache, dataset) {
+        (Some(cache), Some(dataset)) if cache.backend() != dataset.backend() => {
+            Err(RandomXError::BackendConfigError(format!(
+                "cache uses {} backend, but dataset uses {} backend",
+                cache.backend(),
+                dataset.backend()
+            )))
+        },
+        (Some(cache), _) => Ok(cache.backend()),
+        (_, Some(dataset)) => Ok(dataset.backend()),
+        (None, None) => Ok(RandomXBackend::Native),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{ptr, sync::Arc};
+    use std::convert::{TryFrom, TryInto};
 
-    use crate::{RandomXCache, RandomXCacheInner, RandomXDataset, RandomXDatasetInner, RandomXFlag, RandomXVM};
+    use super::{RandomXCacheInner, RandomXVMInner};
+    use crate::{
+        oracle::{native_cache_bytes, native_dataset_item_range, native_hash, DatasetItemRange, RandomXOracleMode},
+        RandomXBackend, RandomXCache, RandomXDataset, RandomXError, RandomXFlag, RandomXVM, RANDOMX_CACHE_SIZE_BYTES,
+        RANDOMX_DATASET_ITEM_SIZE,
+    };
+
+    fn pure_cache_dataset_range(cache: &RandomXCache, start_item: u32, item_count: u32) -> Vec<u8> {
+        match cache.inner.as_ref() {
+            RandomXCacheInner::Pure(handle) => handle.dataset_item_range(start_item, item_count),
+            RandomXCacheInner::Native(_) => panic!("expected pure cache"),
+        }
+    }
 
     #[test]
     fn lib_alloc_cache() {
@@ -535,6 +668,10 @@ mod tests {
         let dataset = RandomXDataset::new(flags, cache.clone(), 0).unwrap();
         let memory = dataset.get_data().unwrap_or_else(|_| std::vec::Vec::new());
         assert!(!memory.is_empty(), "Failed to get dataset memory");
+        assert_eq!(
+            dataset.memory().unwrap().len(),
+            usize::try_from(RandomXDataset::count().unwrap()).unwrap() * RANDOMX_DATASET_ITEM_SIZE
+        );
         let vec = vec![0u8; memory.len()];
         assert_ne!(memory, vec);
         drop(dataset);
@@ -542,23 +679,276 @@ mod tests {
     }
 
     #[test]
-    fn test_null_assignments() {
+    fn lib_cache_memory() {
+        let flags = RandomXFlag::default();
+        let key = "test key 000";
+        let cache = RandomXCache::new(flags, key.as_bytes()).unwrap();
+        let memory = cache.memory().unwrap();
+
+        assert_eq!(memory.len(), RANDOMX_CACHE_SIZE_BYTES);
+        assert_eq!(u64::from_ne_bytes(memory[0..8].try_into().unwrap()), 0x191e0e1d23c02186);
+        assert_eq!(
+            u64::from_ne_bytes(memory[1568413 * 8..1568413 * 8 + 8].try_into().unwrap()),
+            0xf1b62fe6210bf8b1
+        );
+        assert_eq!(
+            u64::from_ne_bytes(memory[33554431 * 8..33554431 * 8 + 8].try_into().unwrap()),
+            0x1f47f056d05cd99b
+        );
+        assert_eq!(cache.get_data().unwrap(), memory);
+    }
+
+    #[test]
+    fn backend_selection_stays_native_by_default() {
         let flags = RandomXFlag::get_recommended_flags();
-        if let Ok(mut vm) = RandomXVM::new(flags, None, None) {
-            let cache = RandomXCache {
-                inner: Arc::new(RandomXCacheInner {
-                    cache_ptr: ptr::null_mut(),
-                }),
-            };
-            assert!(vm.reinit_cache(cache.clone()).is_err());
-            let dataset = RandomXDataset {
-                inner: Arc::new(RandomXDatasetInner {
-                    dataset_ptr: ptr::null_mut(),
-                    dataset_count: 0,
-                    cache,
-                }),
-            };
-            assert!(vm.reinit_dataset(dataset.clone()).is_err());
+        let key = b"Key";
+        let default_cache = RandomXCache::new(flags, key).unwrap();
+        let explicit_cache = RandomXCache::new_with_backend(RandomXBackend::Native, flags, key).unwrap();
+
+        assert_eq!(default_cache.backend(), RandomXBackend::Native);
+        assert_eq!(explicit_cache.backend(), RandomXBackend::Native);
+        assert_eq!(default_cache.get_data().unwrap(), explicit_cache.get_data().unwrap());
+
+        let default_vm = RandomXVM::new(flags, Some(default_cache.clone()), None).unwrap();
+        let explicit_vm =
+            RandomXVM::new_with_backend(RandomXBackend::Native, flags, Some(explicit_cache), None).unwrap();
+
+        assert_eq!(default_vm.backend(), RandomXBackend::Native);
+        assert_eq!(
+            default_vm.calculate_hash(b"Input").unwrap(),
+            explicit_vm.calculate_hash(b"Input").unwrap()
+        );
+    }
+
+    #[test]
+    fn pure_rust_light_backend_matches_oracles() {
+        let key = b"test key 000";
+        let inputs = [b"This is a test".as_slice(), b"This is a second test".as_slice(), b"v2-ready input".as_slice()];
+
+        for flags in [RandomXFlag::default(), RandomXFlag::FLAG_V2] {
+            let cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+            assert_eq!(cache.backend(), RandomXBackend::PureRust);
+            assert!(matches!(cache.inner.as_ref(), RandomXCacheInner::Pure(_)));
+            assert_eq!(cache.get_data().unwrap(), native_cache_bytes(flags, key).unwrap());
+
+            let start = RandomXDataset::count().unwrap() - 4;
+            assert_eq!(
+                pure_cache_dataset_range(&cache, start, 2),
+                native_dataset_item_range(flags, key, DatasetItemRange::new(start, 2)).unwrap()
+            );
+
+            let mut vm = RandomXVM::new_with_backend(RandomXBackend::PureRust, flags, Some(cache.clone()), None).unwrap();
+            assert_eq!(vm.backend(), RandomXBackend::PureRust);
+            assert!(matches!(vm.inner, RandomXVMInner::Pure(_)));
+
+            for input in inputs {
+                assert_eq!(
+                    vm.calculate_hash(input).unwrap(),
+                    native_hash(flags, key, input, RandomXOracleMode::Light).unwrap()
+                );
+            }
+
+            let hash_set = vm.calculate_hash_set(&inputs).unwrap();
+            let expected = inputs
+                .iter()
+                .map(|input| native_hash(flags, key, input, RandomXOracleMode::Light).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(hash_set, expected);
+
+            let replacement_cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+            vm.reinit_cache(replacement_cache).unwrap();
+            assert_eq!(
+                vm.calculate_hash(inputs[0]).unwrap(),
+                native_hash(flags, key, inputs[0], RandomXOracleMode::Light).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn pure_rust_light_mode_matches_upstream_vectors() {
+        let legacy_vectors = [
+            (
+                b"test key 000".as_slice(),
+                b"This is a test".as_slice(),
+                "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f",
+            ),
+            (
+                b"test key 000".as_slice(),
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969",
+            ),
+            (
+                b"test key 001".as_slice(),
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "e9ff4503201c0c2cca26d285c93ae883f9b1d30c9eb240b820756f2d5a7905fc",
+            ),
+        ];
+        let v2_vectors = [
+            (
+                b"test key 000".as_slice(),
+                b"This is a test".as_slice(),
+                "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            ),
+            (
+                b"test key 000".as_slice(),
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf",
+            ),
+            (
+                b"test key 001".as_slice(),
+                hex::decode("0b0b98bea7e805e0010a2126d287a2a0cc833d312cb786385a7c2f9de69d25537f584a9bc9977b00000000666fd8753bf61a8631f12984e3fd44f4014eca629276817b56f32e9b68bd82f416")
+                    .unwrap()
+                    .leak(),
+                "c8e92c5f7c1946fecf06bc382b92e3111da38ee3e6a5ad90704e1a9d8aaf6e76",
+            ),
+        ];
+
+        for (flags, vectors) in [
+            (RandomXFlag::get_recommended_flags(), legacy_vectors.as_slice()),
+            (
+                RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2,
+                v2_vectors.as_slice(),
+            ),
+        ] {
+            for (key, input, expected) in vectors {
+                let cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+                let vm = RandomXVM::new_with_backend(RandomXBackend::PureRust, flags, Some(cache), None).unwrap();
+                assert_eq!(vm.calculate_hash(input).unwrap(), hex::decode(expected).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "expensive full dataset parity check"]
+    fn pure_rust_full_memory_backend_matches_oracles() {
+        let key = b"test key 000";
+        let inputs = [b"This is a test".as_slice(), b"dataset-backed pure hash".as_slice()];
+
+        for flags in [RandomXFlag::default(), RandomXFlag::FLAG_V2] {
+            let pure_cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+            let pure_dataset =
+                RandomXDataset::new_with_backend(RandomXBackend::PureRust, flags, pure_cache.clone(), 0).unwrap();
+            let full_flags = flags | RandomXFlag::FLAG_FULL_MEM;
+            let start = RandomXDataset::count().unwrap() - 4;
+
+            assert_eq!(pure_dataset.backend(), RandomXBackend::PureRust);
+            assert_eq!(
+                pure_dataset.item_range(start, 2).unwrap(),
+                native_dataset_item_range(flags, key, DatasetItemRange::new(start, 2)).unwrap()
+            );
+
+            let mut full_vm =
+                RandomXVM::new_with_backend(RandomXBackend::PureRust, full_flags, None, Some(pure_dataset.clone()))
+                    .unwrap();
+            assert_eq!(full_vm.backend(), RandomXBackend::PureRust);
+
+            for input in inputs {
+                assert_eq!(
+                    full_vm.calculate_hash(input).unwrap(),
+                    native_hash(full_flags, key, input, RandomXOracleMode::FullMemory).unwrap()
+                );
+            }
+
+            let replacement_cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+            let replacement_dataset =
+                RandomXDataset::new_with_backend(RandomXBackend::PureRust, flags, replacement_cache, 0).unwrap();
+            full_vm.reinit_dataset(replacement_dataset).unwrap();
+
+            let light_vm =
+                RandomXVM::new_with_backend(RandomXBackend::PureRust, flags, Some(pure_cache.clone()), None).unwrap();
+            assert_eq!(full_vm.calculate_hash(inputs[0]).unwrap(), light_vm.calculate_hash(inputs[0]).unwrap());
+        }
+    }
+
+    #[test]
+    fn pure_rust_full_memory_paths_validate_inputs() {
+        let start = RandomXDataset::count().unwrap() - 1;
+
+        for flags in [RandomXFlag::default(), RandomXFlag::FLAG_V2] {
+            let full_flags = flags | RandomXFlag::FLAG_FULL_MEM;
+            let pure_cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, b"Key").unwrap();
+            let native_cache = RandomXCache::new(flags, b"Key").unwrap();
+
+            assert!(matches!(
+                RandomXDataset::new_with_backend(RandomXBackend::PureRust, flags, native_cache, 0).unwrap_err(),
+                RandomXError::BackendConfigError(_)
+            ));
+            assert!(matches!(
+                RandomXVM::new_with_backend(RandomXBackend::PureRust, full_flags, Some(pure_cache.clone()), None)
+                    .unwrap_err(),
+                RandomXError::FlagConfigError(_)
+            ));
+
+            let native_dataset = RandomXDataset::new(flags, RandomXCache::new(flags, b"Key").unwrap(), start).unwrap();
+
+            assert!(matches!(
+                RandomXVM::new_with_backend(
+                    RandomXBackend::PureRust,
+                    full_flags,
+                    Some(pure_cache.clone()),
+                    Some(native_dataset),
+                )
+                .unwrap_err(),
+                RandomXError::BackendConfigError(_)
+            ));
+
+            let sliced_dataset =
+                RandomXDataset::new_with_backend(RandomXBackend::PureRust, flags, pure_cache.clone(), start).unwrap();
+            let vm = RandomXVM::new_with_backend(
+                RandomXBackend::PureRust,
+                full_flags,
+                None,
+                Some(sliced_dataset.clone()),
+            )
+            .unwrap();
+
+            assert!(matches!(sliced_dataset.memory(), Ok(memory) if !memory.is_empty()));
+            assert_eq!(vm.backend(), RandomXBackend::PureRust);
+            assert_eq!(
+                sliced_dataset.item_range(start, 1).unwrap(),
+                native_dataset_item_range(flags, b"Key", DatasetItemRange::new(start, 1)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn native_oracle_helpers_match_wrapper_paths() {
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+        let key = b"test key 000";
+        let input = b"This is a test";
+
+        let cache = RandomXCache::new(flags, key).unwrap();
+        assert_eq!(cache.get_data().unwrap(), native_cache_bytes(flags, key).unwrap());
+
+        let dataset = RandomXDataset::new(flags, cache.clone(), 0).unwrap();
+        assert_eq!(
+            dataset.item_range(0, 2).unwrap(),
+            native_dataset_item_range(flags, key, DatasetItemRange::new(0, 2)).unwrap()
+        );
+
+        let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+        assert_eq!(
+            vm.calculate_hash(input).unwrap(),
+            native_hash(flags, key, input, RandomXOracleMode::Light).unwrap()
+        );
+    }
+
+    #[test]
+    fn pure_rust_dataset_ranges_match_native_backend_for_both_modes() {
+        let tail_start = RandomXDataset::count().unwrap() - 4;
+        let ranges = [(0u32, 1u32), (7u32, 2u32), (tail_start, 2u32)];
+
+        for flags in [RandomXFlag::default(), RandomXFlag::FLAG_V2] {
+            let key = b"test key 000";
+            let pure_cache = RandomXCache::new_with_backend(RandomXBackend::PureRust, flags, key).unwrap();
+            let native_cache = RandomXCache::new(flags, key).unwrap();
+            let pure_dataset =
+                RandomXDataset::new_with_backend(RandomXBackend::PureRust, flags, pure_cache.clone(), 0).unwrap();
+            let native_dataset = RandomXDataset::new(flags, native_cache, 0).unwrap();
+
+            for (start, count) in ranges {
+                assert_eq!(pure_dataset.item_range(start, count).unwrap(), native_dataset.item_range(start, count).unwrap());
+            }
         }
     }
 
@@ -643,10 +1033,13 @@ mod tests {
         let dataset = RandomXDataset::new(flags, cache.clone(), 0).unwrap();
         let vm = RandomXVM::new(flags, Some(cache.clone()), Some(dataset.clone())).unwrap();
         let hash = vm.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm);
         drop(dataset);
         drop(cache);
@@ -655,10 +1048,13 @@ mod tests {
         let dataset1 = RandomXDataset::new(flags, cache1.clone(), 0).unwrap();
         let vm1 = RandomXVM::new(flags, Some(cache1.clone()), Some(dataset1.clone())).unwrap();
         let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash1, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash1,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm1);
         drop(dataset1);
         drop(cache1);
@@ -675,10 +1071,13 @@ mod tests {
         drop(dataset);
         drop(cache);
         let hash = vm.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm);
 
         let cache1 = RandomXCache::new(flags, key.as_bytes()).unwrap();
@@ -687,10 +1086,13 @@ mod tests {
         drop(dataset1);
         drop(cache1);
         let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash1, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash1,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm1);
     }
 
@@ -744,6 +1146,35 @@ mod tests {
     }
 
     #[test]
+    fn test_vectors_fast_mode_v2() {
+        let key = b"test key 000";
+        let vectors = [
+            (
+                b"This is a test".as_slice(),
+                "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            ),
+            (
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf",
+            ),
+            (
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "4d6b063a1a603751d525f18a171336a4002f2f06df6c17e4b25fe17e17796e42",
+            ),
+        ];
+
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_FULL_MEM | RandomXFlag::FLAG_V2;
+        let cache = RandomXCache::new(flags, key).unwrap();
+        let dataset = RandomXDataset::new(flags, cache, 0).unwrap();
+        let vm = RandomXVM::new(flags, None, Some(dataset)).unwrap();
+
+        for (input, expected) in vectors {
+            let hash = vm.calculate_hash(input).unwrap();
+            assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
     fn test_vectors_light_mode() {
         // test vectors from https://github.com/tevador/RandomX/blob/040f4500a6e79d54d84a668013a94507045e786f/src/tests/tests.cpp#L963-L985
         let vectors = [
@@ -775,6 +1206,67 @@ mod tests {
             let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
             let hash = vm.calculate_hash(input).unwrap();
             assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
+    fn test_vectors_light_mode_v2() {
+        let vectors = [
+            (
+                b"test key 000",
+                b"This is a test".as_slice(),
+                "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            ),
+            (
+                b"test key 000",
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf",
+            ),
+            (
+                b"test key 000",
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "4d6b063a1a603751d525f18a171336a4002f2f06df6c17e4b25fe17e17796e42",
+            ),
+            (
+                b"test key 001",
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "97024134686ce27d362ea8d86d8ef16483ac272abdabd46ef13359400777fe5e",
+            ),
+            (
+                b"test key 001",
+                hex::decode("0b0b98bea7e805e0010a2126d287a2a0cc833d312cb786385a7c2f9de69d25537f584a9bc9977b00000000666fd8753bf61a8631f12984e3fd44f4014eca629276817b56f32e9b68bd82f416")
+                    .unwrap()
+                    .leak(),
+                "c8e92c5f7c1946fecf06bc382b92e3111da38ee3e6a5ad90704e1a9d8aaf6e76",
+            ),
+        ];
+
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+        for (key, input, expected) in vectors {
+            let cache = RandomXCache::new(flags, key).unwrap();
+            let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+            let hash = vm.calculate_hash(input).unwrap();
+            assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
+    fn randomx_hash_set_v2_matches_single_hashes() {
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+        let key = b"test key 000";
+        let inputs = vec![
+            b"This is a test".as_slice(),
+            b"Lorem ipsum dolor sit amet".as_slice(),
+            b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+        ];
+
+        let cache = RandomXCache::new(flags, key).unwrap();
+        let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+        let hashes = vm.calculate_hash_set(inputs.as_slice()).unwrap();
+
+        assert_eq!(hashes.len(), inputs.len());
+        for (input, hash) in inputs.into_iter().zip(hashes.into_iter()) {
+            assert_eq!(hash, vm.calculate_hash(input).unwrap());
         }
     }
 }

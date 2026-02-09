@@ -26,9 +26,19 @@ use cmake::Config;
 
 #[allow(clippy::too_many_lines)]
 fn main() {
-    let randomx_path = Config::new(env::var("RANDOMX_DIR").unwrap_or_else(|_| "RandomX".to_string()))
-        .define("DARCH", "native")
-        .build();
+    let randomx_dir = env::var("RANDOMX_DIR").unwrap_or_else(|_| "RandomX".to_string());
+    let host = env::var("HOST").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+
+    let mut config = Config::new(randomx_dir);
+    if let Ok(arch) = env::var("RANDOMX_RS_ARCH") {
+        config.define("DARCH", &arch);
+    } else if host == target {
+        // Native builds keep upstream's optimized path; cross builds should default to portable.
+        config.define("DARCH", "native");
+    }
+
+    let randomx_path = config.build();
 
     println!("cargo:rustc-link-search=native={}/lib64", randomx_path.display());
     println!("cargo:rustc-link-search=native={}/lib", randomx_path.display());
@@ -41,7 +51,7 @@ fn main() {
     };
     println!("cargo:rustc-link-lib=dylib={}", dylib_name);
 
-    if cfg!(target_os = "windows") {
+    if target_os == "windows" {
         println!("cargo:rustc-link-lib=advapi32");
     }
 }

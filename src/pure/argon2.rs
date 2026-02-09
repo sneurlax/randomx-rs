@@ -19,6 +19,7 @@ const ARGON2_PREHASH_SEED_LENGTH: usize = 72;
 const ARGON2_VERSION_NUMBER: u32 = 0x13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[repr(transparent)]
 pub(crate) struct ArgonBlock {
     words: [u64; ARGON2_QWORDS_IN_BLOCK],
 }
@@ -96,6 +97,11 @@ impl ArgonMemory {
             }
         }
         bytes
+    }
+
+    pub(crate) fn as_le_bytes(&self) -> &[u8] {
+        let len = self.blocks.len() * ARGON2_BLOCK_SIZE;
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr().cast::<u8>(), len) }
     }
 }
 
