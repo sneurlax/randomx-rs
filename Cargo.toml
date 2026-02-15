@@ -30,3 +30,7 @@ cmake = "0.1"
 
 [profile.release]
 lto = false
+
+[[bench]]
+name = "backend_compare"
+harness = false
