@@ -60,7 +60,11 @@ pub fn fuzz_randomx_alloc_cache(data: Vec<u8>) -> bool {
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 
 pub fn fuzz_randomx_create_vm_with_cache_only(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         if let Ok(mut vm) = RandomXVM::new(flags, Some(cache.clone()), None) {
             let _unused = vm.reinit_cache(cache);
@@ -86,7 +90,11 @@ pub fn fuzz_randomx_create_vm_with_cache_only(data: Vec<u8>) -> bool {
 /// - `pub fn randomx_get_dataset_memory`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_create_vm_with_cache_and_dataset(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         let start = if data.is_empty() { 0u32 } else { u32::from(data[0] % 3) };
         if let Ok(dataset) = RandomXDataset::new(flags, cache.clone(), start) {
@@ -143,7 +151,11 @@ fn calculate_hashes(hash_data: &[u8], vm: &mut RandomXVM, iterations: u8) {
 /// - `pub fn randomx_release_cache`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_vm_calculate_hash_with_cache_only(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         let vm = RandomXVM::new(flags, Some(cache), None);
         if let Ok(mut vm) = vm {
@@ -172,7 +184,11 @@ pub fn fuzz_randomx_vm_calculate_hash_with_cache_only(data: Vec<u8>) -> bool {
 /// - `pub fn randomx_release_dataset`
 #[allow(clippy::needless_pass_by_value)] // This is required by the `QuickCheck` fuzzing framework
 pub fn fuzz_randomx_vm_calculate_hash_with_cache_and_dataset(data: Vec<u8>) -> bool {
-    let flags = RandomXFlag::get_recommended_flags();
+    let flags = if data.first().map_or(false, |byte| byte & 1 == 1) {
+        RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
+    } else {
+        RandomXFlag::get_recommended_flags()
+    };
     if let Ok(cache) = RandomXCache::new(flags, &data) {
         if let Ok(dataset) = RandomXDataset::new(flags, cache.clone(), 0) {
             let vm = RandomXVM::new(flags, Some(cache), Some(dataset.clone()));
@@ -189,10 +205,8 @@ mod tests {
     use quickcheck::QuickCheck;
 
     use crate::test_utils::{
-        fuzz_randomx_alloc_cache,
-        fuzz_randomx_create_vm_with_cache_and_dataset,
-        fuzz_randomx_create_vm_with_cache_only,
-        fuzz_randomx_vm_calculate_hash_with_cache_and_dataset,
+        fuzz_randomx_alloc_cache, fuzz_randomx_create_vm_with_cache_and_dataset,
+        fuzz_randomx_create_vm_with_cache_only, fuzz_randomx_vm_calculate_hash_with_cache_and_dataset,
         fuzz_randomx_vm_calculate_hash_with_cache_only,
     };
 

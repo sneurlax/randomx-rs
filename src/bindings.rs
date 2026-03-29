@@ -22,6 +22,17 @@
 
 use libc::{c_uint, c_ulong, c_void};
 pub const RANDOMX_HASH_SIZE: u32 = 32;
+pub const RANDOMX_DATASET_ITEM_SIZE: usize = 64;
+pub const RANDOMX_FLAG_DEFAULT: u32 = 0;
+pub const RANDOMX_FLAG_LARGE_PAGES: u32 = 1;
+pub const RANDOMX_FLAG_HARD_AES: u32 = 2;
+pub const RANDOMX_FLAG_FULL_MEM: u32 = 4;
+pub const RANDOMX_FLAG_JIT: u32 = 8;
+pub const RANDOMX_FLAG_SECURE: u32 = 16;
+pub const RANDOMX_FLAG_ARGON2_SSSE3: u32 = 32;
+pub const RANDOMX_FLAG_ARGON2_AVX2: u32 = 64;
+pub const RANDOMX_FLAG_ARGON2: u32 = 96;
+pub const RANDOMX_FLAG_V2: u32 = 128;
 
 #[repr(C)]
 pub struct randomx_dataset {
@@ -41,6 +52,7 @@ pub struct randomx_vm {
 extern "C" {
     pub fn randomx_alloc_cache(flags: c_uint) -> *mut randomx_cache;
     pub fn randomx_init_cache(cache: *mut randomx_cache, key: *const c_void, keySize: usize);
+    pub fn randomx_get_cache_memory(cache: *mut randomx_cache) -> *mut c_void;
     pub fn randomx_release_cache(cache: *mut randomx_cache);
     pub fn randomx_alloc_dataset(flags: c_uint) -> *mut randomx_dataset;
     pub fn randomx_dataset_item_count() -> c_ulong;
@@ -95,6 +107,8 @@ mod tests {
         unsafe {
             randomx_init_cache(cache, key.as_ptr() as _, key.len());
         }
+        let cache_memory = unsafe { randomx_get_cache_memory(cache) };
+        assert!(!cache_memory.is_null(), "Failed to get cache memory");
         unsafe {
             randomx_release_cache(cache);
         }
@@ -167,8 +181,8 @@ mod tests {
 
         let flag: c_uint = 0;
 
-        let arr = [0u8; RANDOMX_HASH_SIZE as usize];
-        let output_ptr = arr.as_ptr() as *mut c_void;
+        let mut arr = [0u8; RANDOMX_HASH_SIZE as usize];
+        let output_ptr = arr.as_mut_ptr() as *mut c_void;
 
         let cache = unsafe { randomx_alloc_cache(flag) };
 
@@ -204,8 +218,8 @@ mod tests {
 
         let flag: c_uint = 0;
 
-        let arr = [0u8; RANDOMX_HASH_SIZE as usize];
-        let output_ptr = arr.as_ptr() as *mut c_void;
+        let mut arr = [0u8; RANDOMX_HASH_SIZE as usize];
+        let output_ptr = arr.as_mut_ptr() as *mut c_void;
 
         let cache = unsafe { randomx_alloc_cache(flag) };
 

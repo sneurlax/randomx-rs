@@ -38,60 +38,53 @@ mod bindings;
 /// Test utilities for fuzzing
 pub mod test_utils;
 
-use std::{convert::TryFrom, num::TryFromIntError, ptr, sync::Arc};
+use std::{convert::TryFrom, num::TryFromIntError, ptr, slice, sync::Arc};
 
 use bindings::{
-    randomx_alloc_cache,
-    randomx_alloc_dataset,
-    randomx_cache,
-    randomx_calculate_hash,
-    randomx_create_vm,
-    randomx_dataset,
-    randomx_dataset_item_count,
-    randomx_destroy_vm,
-    randomx_get_dataset_memory,
-    randomx_init_cache,
-    randomx_init_dataset,
-    randomx_release_cache,
-    randomx_release_dataset,
-    randomx_vm,
-    randomx_vm_set_cache,
-    randomx_vm_set_dataset,
-    RANDOMX_HASH_SIZE,
+    randomx_alloc_cache, randomx_alloc_dataset, randomx_cache, randomx_calculate_hash, randomx_create_vm,
+    randomx_dataset, randomx_dataset_item_count, randomx_destroy_vm, randomx_get_cache_memory,
+    randomx_get_dataset_memory, randomx_init_cache, randomx_init_dataset, randomx_release_cache,
+    randomx_release_dataset, randomx_vm, randomx_vm_set_cache, randomx_vm_set_dataset, RANDOMX_FLAG_ARGON2,
+    RANDOMX_FLAG_ARGON2_AVX2, RANDOMX_FLAG_ARGON2_SSSE3, RANDOMX_FLAG_DEFAULT, RANDOMX_FLAG_FULL_MEM,
+    RANDOMX_FLAG_HARD_AES, RANDOMX_FLAG_JIT, RANDOMX_FLAG_LARGE_PAGES, RANDOMX_FLAG_SECURE, RANDOMX_FLAG_V2,
 };
 use bitflags::bitflags;
 use libc::{c_ulong, c_void};
 use thiserror::Error;
 
 use crate::bindings::{
-    randomx_calculate_hash_first,
-    randomx_calculate_hash_last,
-    randomx_calculate_hash_next,
-    randomx_get_flags,
+    randomx_calculate_hash_first, randomx_calculate_hash_last, randomx_calculate_hash_next, randomx_get_flags,
 };
+
+pub use crate::bindings::{RANDOMX_DATASET_ITEM_SIZE, RANDOMX_HASH_SIZE};
+
+/// The number of bytes in the internal cache buffer returned by `randomx_get_cache_memory`.
+pub const RANDOMX_CACHE_SIZE_BYTES: usize = 262_144 * 1024;
 
 bitflags! {
     /// RandomX Flags are used to configure the library.
     pub struct RandomXFlag: u32 {
         /// No flags set. Works on all platforms, but is the slowest.
-        const FLAG_DEFAULT      = 0b0000_0000;
+        const FLAG_DEFAULT      = RANDOMX_FLAG_DEFAULT;
         /// Allocate memory in large pages.
-        const FLAG_LARGE_PAGES  = 0b0000_0001;
+        const FLAG_LARGE_PAGES  = RANDOMX_FLAG_LARGE_PAGES;
         /// Use hardware accelerated AES.
-        const FLAG_HARD_AES     = 0b0000_0010;
+        const FLAG_HARD_AES     = RANDOMX_FLAG_HARD_AES;
         /// Use the full dataset.
-        const FLAG_FULL_MEM     = 0b0000_0100;
+        const FLAG_FULL_MEM     = RANDOMX_FLAG_FULL_MEM;
         /// Use JIT compilation support.
-        const FLAG_JIT          = 0b0000_1000;
+        const FLAG_JIT          = RANDOMX_FLAG_JIT;
         /// When combined with FLAG_JIT, the JIT pages are never writable and executable at the
         /// same time.
-        const FLAG_SECURE       = 0b0001_0000;
+        const FLAG_SECURE       = RANDOMX_FLAG_SECURE;
         /// Optimize Argon2 for CPUs with the SSSE3 instruction set.
-        const FLAG_ARGON2_SSSE3 = 0b0010_0000;
+        const FLAG_ARGON2_SSSE3 = RANDOMX_FLAG_ARGON2_SSSE3;
         /// Optimize Argon2 for CPUs with the AVX2 instruction set.
-        const FLAG_ARGON2_AVX2  = 0b0100_0000;
+        const FLAG_ARGON2_AVX2  = RANDOMX_FLAG_ARGON2_AVX2;
         /// Optimize Argon2 for CPUs without the AVX2 or SSSE3 instruction sets.
-        const FLAG_ARGON2       = 0b0110_0000;
+        const FLAG_ARGON2       = RANDOMX_FLAG_ARGON2;
+        /// Enable the RandomX v2 algorithm.
+        const FLAG_V2           = RANDOMX_FLAG_V2;
     }
 }
 
@@ -188,6 +181,21 @@ impl RandomXCache {
             }
         }
     }
+
+    /// Returns the internal cache memory as a borrowed byte slice.
+    pub fn memory(&self) -> Result<&[u8], RandomXError> {
+        let memory = unsafe { randomx_get_cache_memory(self.inner.cache_ptr) };
+        if memory.is_null() {
+            Err(RandomXError::Other("Could not get cache memory".into()))
+        } else {
+            Ok(unsafe { slice::from_raw_parts(memory.cast::<u8>(), RANDOMX_CACHE_SIZE_BYTES) })
+        }
+    }
+
+    /// Returns a copy of the internal cache memory.
+    pub fn get_data(&self) -> Result<Vec<u8>, RandomXError> {
+        Ok(self.memory()?.to_vec())
+    }
 }
 
 #[derive(Debug)]
@@ -249,7 +257,7 @@ impl RandomXDataset {
                         result.inner.dataset_ptr,
                         result.inner.cache.inner.cache_ptr,
                         c_ulong::from(start),
-                        c_ulong::from(item_count),
+                        c_ulong::from(item_count - start),
                     );
                 }
                 Ok(result)
@@ -290,6 +298,42 @@ impl RandomXDataset {
             Ok(result)
         }
     }
+
+    /// Returns the internal dataset memory as a borrowed byte slice.
+    pub fn memory(&self) -> Result<&[u8], RandomXError> {
+        let memory = unsafe { randomx_get_dataset_memory(self.inner.dataset_ptr) };
+        if memory.is_null() {
+            Err(RandomXError::Other("Could not get dataset memory".into()))
+        } else {
+            let item_count = usize::try_from(self.inner.dataset_count)?;
+            let dataset_bytes = item_count
+                .checked_mul(RANDOMX_DATASET_ITEM_SIZE)
+                .ok_or_else(|| RandomXError::Other("Dataset length overflowed usize".to_string()))?;
+            Ok(unsafe { slice::from_raw_parts(memory.cast::<u8>(), dataset_bytes) })
+        }
+    }
+
+    /// Returns a copy of a selected item range from the dataset.
+    pub fn item_range(&self, start_item: u32, item_count: u32) -> Result<Vec<u8>, RandomXError> {
+        let end_item = start_item
+            .checked_add(item_count)
+            .ok_or_else(|| RandomXError::ParameterError("dataset item range overflowed".to_string()))?;
+        if end_item > self.inner.dataset_count {
+            return Err(RandomXError::ParameterError(format!(
+                "dataset item range out of bounds: start: {start_item}, item_count: {item_count}, dataset_count: {}",
+                self.inner.dataset_count
+            )));
+        }
+
+        let start = usize::try_from(start_item)?
+            .checked_mul(RANDOMX_DATASET_ITEM_SIZE)
+            .ok_or_else(|| RandomXError::Other("Dataset start offset overflowed usize".to_string()))?;
+        let len = usize::try_from(item_count)?
+            .checked_mul(RANDOMX_DATASET_ITEM_SIZE)
+            .ok_or_else(|| RandomXError::Other("Dataset length overflowed usize".to_string()))?;
+
+        Ok(self.memory()?[start..start + len].to_vec())
+    }
 }
 
 #[derive(Debug)]
@@ -315,12 +359,13 @@ impl Drop for RandomXVM {
 impl RandomXVM {
     /// Creates a new `VM` and initializes it, error on failure.
     ///
-    /// `flags` is any combination of the following 5 flags:
+    /// `flags` is any combination of the following 6 flags:
     /// * FLAG_LARGE_PAGES
     /// * FLAG_HARD_AES
     /// * FLAG_FULL_MEM
     /// * FLAG_JIT
     /// * FLAG_SECURE
+    /// * FLAG_V2
     ///
     /// Or
     ///
@@ -353,12 +398,16 @@ impl RandomXVM {
                     .map(|data| data.inner.dataset_ptr)
                     .unwrap_or_else(ptr::null_mut);
                 let vm = unsafe { randomx_create_vm(flags.bits, cache_ptr, dataset_ptr) };
-                Ok(RandomXVM {
-                    vm,
-                    flags,
-                    linked_cache: cache,
-                    linked_dataset: dataset,
-                })
+                if vm.is_null() {
+                    Err(RandomXError::CreationError("Failed to allocate VM".to_string()))
+                } else {
+                    Ok(RandomXVM {
+                        vm,
+                        flags,
+                        linked_cache: cache,
+                        linked_dataset: dataset,
+                    })
+                }
             },
         }
     }
@@ -404,8 +453,8 @@ impl RandomXVM {
         } else {
             let size_input = input.len();
             let input_ptr = input.as_ptr() as *mut c_void;
-            let arr = [0; RANDOMX_HASH_SIZE as usize];
-            let output_ptr = arr.as_ptr() as *mut c_void;
+            let mut arr = [0u8; RANDOMX_HASH_SIZE as usize];
+            let output_ptr = arr.as_mut_ptr() as *mut c_void;
             unsafe {
                 randomx_calculate_hash(self.vm, input_ptr, size_input, output_ptr);
             }
@@ -425,75 +474,69 @@ impl RandomXVM {
     #[allow(clippy::needless_range_loop)] // Range loop is not only for indexing `input`
     pub fn calculate_hash_set(&self, input: &[&[u8]]) -> Result<Vec<Vec<u8>>, RandomXError> {
         if input.is_empty() {
-            // Empty set
             return Err(RandomXError::ParameterError("input was empty".to_string()));
         }
 
-        let mut result = Vec::new();
-        // For single input
         if input.len() == 1 {
-            let hash = self.calculate_hash(input[0])?;
-            result.push(hash);
-            return Ok(result);
+            return Ok(vec![self.calculate_hash(input[0])?]);
         }
 
-        // For multiple inputs
-        let mut output_ptr: *mut c_void = ptr::null_mut();
-        let arr = [0; RANDOMX_HASH_SIZE as usize];
+        let mut result = Vec::with_capacity(input.len());
 
-        // Not len() as last iteration assigns final hash
-        let iterations = input.len() + 1;
-        for i in 0..iterations {
-            if i == iterations - 1 {
-                // For last iteration
+        for (index, current) in input.iter().enumerate() {
+            if current.is_empty() {
+                if index > 0 {
+                    let mut completed = [0u8; RANDOMX_HASH_SIZE as usize];
+                    unsafe {
+                        randomx_calculate_hash_last(self.vm, completed.as_mut_ptr() as *mut c_void);
+                    }
+                }
+                return Err(RandomXError::ParameterError("input was empty".to_string()));
+            }
+
+            let input_ptr = current.as_ptr() as *mut c_void;
+            let input_len = current.len();
+            if index == 0 {
                 unsafe {
-                    randomx_calculate_hash_last(self.vm, output_ptr);
+                    randomx_calculate_hash_first(self.vm, input_ptr, input_len);
                 }
             } else {
-                if input[i].is_empty() {
-                    // Stop calculations
-                    if arr != [0; RANDOMX_HASH_SIZE as usize] {
-                        // Complete what was started
-                        unsafe {
-                            randomx_calculate_hash_last(self.vm, output_ptr);
-                        }
-                    }
-                    return Err(RandomXError::ParameterError("input was empty".to_string()));
-                };
-                let size_input = input[i].len();
-                let input_ptr = input[i].as_ptr() as *mut c_void;
-                output_ptr = arr.as_ptr() as *mut c_void;
-                if i == 0 {
-                    // For first iteration
-                    unsafe {
-                        randomx_calculate_hash_first(self.vm, input_ptr, size_input);
-                    }
-                } else {
-                    unsafe {
-                        // For every other iteration
-                        randomx_calculate_hash_next(self.vm, input_ptr, size_input, output_ptr);
-                    }
+                let mut output = [0u8; RANDOMX_HASH_SIZE as usize];
+                unsafe {
+                    randomx_calculate_hash_next(self.vm, input_ptr, input_len, output.as_mut_ptr() as *mut c_void);
                 }
-            }
-
-            if i != 0 {
-                // First hash is only available in 2nd iteration
-                if arr == [0; RANDOMX_HASH_SIZE as usize] {
+                if output == [0; RANDOMX_HASH_SIZE as usize] {
                     return Err(RandomXError::Other("RandomX hash was zero".to_string()));
                 }
-                let output: Vec<u8> = arr.to_vec();
-                result.push(output);
+                result.push(output.to_vec());
             }
         }
+
+        let mut output = [0u8; RANDOMX_HASH_SIZE as usize];
+        unsafe {
+            randomx_calculate_hash_last(self.vm, output.as_mut_ptr() as *mut c_void);
+        }
+        if output == [0; RANDOMX_HASH_SIZE as usize] {
+            return Err(RandomXError::Other("RandomX hash was zero".to_string()));
+        }
+        result.push(output.to_vec());
+
         Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{ptr, sync::Arc};
+    use std::{
+        convert::{TryFrom, TryInto},
+        ptr,
+        sync::Arc,
+    };
 
-    use crate::{RandomXCache, RandomXCacheInner, RandomXDataset, RandomXDatasetInner, RandomXFlag, RandomXVM};
+    use crate::{
+        RandomXCache, RandomXCacheInner, RandomXDataset, RandomXDatasetInner, RandomXFlag, RandomXVM,
+        RANDOMX_CACHE_SIZE_BYTES, RANDOMX_DATASET_ITEM_SIZE,
+    };
 
     #[test]
     fn lib_alloc_cache() {
@@ -533,12 +576,37 @@ mod tests {
         let key = "Key";
         let cache = RandomXCache::new(flags, key.as_bytes()).unwrap();
         let dataset = RandomXDataset::new(flags, cache.clone(), 0).unwrap();
-        let memory = dataset.get_data().unwrap_or_else(|_| std::vec::Vec::new());
-        assert!(!memory.is_empty(), "Failed to get dataset memory");
-        let vec = vec![0u8; memory.len()];
-        assert_ne!(memory, vec);
+        let memory = dataset.memory().unwrap();
+        assert_eq!(
+            memory.len(),
+            usize::try_from(RandomXDataset::count().unwrap()).unwrap() * RANDOMX_DATASET_ITEM_SIZE
+        );
+        let first_item = dataset.item_range(0, 1).unwrap();
+        assert_eq!(first_item.len(), RANDOMX_DATASET_ITEM_SIZE);
+        assert_eq!(&memory[..RANDOMX_DATASET_ITEM_SIZE], first_item.as_slice());
+        assert_ne!(first_item, vec![0u8; RANDOMX_DATASET_ITEM_SIZE]);
         drop(dataset);
         drop(cache);
+    }
+
+    #[test]
+    fn lib_cache_memory() {
+        let flags = RandomXFlag::get_recommended_flags();
+        let key = "test key 000";
+        let cache = RandomXCache::new(flags, key.as_bytes()).unwrap();
+        let memory = cache.memory().unwrap();
+
+        assert_eq!(memory.len(), RANDOMX_CACHE_SIZE_BYTES);
+        assert_eq!(u64::from_ne_bytes(memory[0..8].try_into().unwrap()), 0x191e0e1d23c02186);
+        assert_eq!(
+            u64::from_ne_bytes(memory[1568413 * 8..1568413 * 8 + 8].try_into().unwrap()),
+            0xf1b62fe6210bf8b1
+        );
+        assert_eq!(
+            u64::from_ne_bytes(memory[33554431 * 8..33554431 * 8 + 8].try_into().unwrap()),
+            0x1f47f056d05cd99b
+        );
+        assert_eq!(cache.get_data().unwrap(), memory);
     }
 
     #[test]
@@ -564,74 +632,83 @@ mod tests {
 
     #[test]
     fn lib_calculate_hash() {
-        let flags = RandomXFlag::get_recommended_flags();
-        let flags2 = flags | RandomXFlag::FLAG_FULL_MEM;
         let key = "Key";
         let input = "Input";
-        let cache1 = RandomXCache::new(flags, key.as_bytes()).unwrap();
-        let mut vm1 = RandomXVM::new(flags, Some(cache1.clone()), None).unwrap();
-        let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        let vec = vec![0u8; hash1.len()];
-        assert_ne!(hash1, vec);
-        let reinit_cache = vm1.reinit_cache(cache1.clone());
-        assert!(reinit_cache.is_ok());
-        let hash2 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        assert_ne!(hash2, vec);
-        assert_eq!(hash1, hash2);
+        for flags in [
+            RandomXFlag::get_recommended_flags(),
+            RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2,
+        ] {
+            let flags2 = flags | RandomXFlag::FLAG_FULL_MEM;
+            let cache1 = RandomXCache::new(flags, key.as_bytes()).unwrap();
+            let mut vm1 = RandomXVM::new(flags, Some(cache1.clone()), None).unwrap();
+            let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
+            let vec = vec![0u8; hash1.len()];
+            assert_ne!(hash1, vec);
+            let reinit_cache = vm1.reinit_cache(cache1.clone());
+            assert!(reinit_cache.is_ok());
+            let hash2 = vm1.calculate_hash(input.as_bytes()).expect("no data");
+            assert_ne!(hash2, vec);
+            assert_eq!(hash1, hash2);
 
-        let cache2 = RandomXCache::new(flags, key.as_bytes()).unwrap();
-        let vm2 = RandomXVM::new(flags, Some(cache2.clone()), None).unwrap();
-        let hash3 = vm2.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash2, hash3);
+            let cache2 = RandomXCache::new(flags, key.as_bytes()).unwrap();
+            let vm2 = RandomXVM::new(flags, Some(cache2.clone()), None).unwrap();
+            let hash3 = vm2.calculate_hash(input.as_bytes()).expect("no data");
+            assert_eq!(hash2, hash3);
 
-        let cache3 = RandomXCache::new(flags, key.as_bytes()).unwrap();
-        let dataset3 = RandomXDataset::new(flags, cache3.clone(), 0).unwrap();
-        let mut vm3 = RandomXVM::new(flags2, None, Some(dataset3.clone())).unwrap();
-        let hash4 = vm3.calculate_hash(input.as_bytes()).expect("no data");
-        assert_ne!(hash3, vec);
-        let reinit_dataset = vm3.reinit_dataset(dataset3.clone());
-        assert!(reinit_dataset.is_ok());
-        let hash5 = vm3.calculate_hash(input.as_bytes()).expect("no data");
-        assert_ne!(hash4, vec);
-        assert_eq!(hash4, hash5);
+            let cache3 = RandomXCache::new(flags, key.as_bytes()).unwrap();
+            let dataset3 = RandomXDataset::new(flags, cache3.clone(), 0).unwrap();
+            let mut vm3 = RandomXVM::new(flags2, None, Some(dataset3.clone())).unwrap();
+            let hash4 = vm3.calculate_hash(input.as_bytes()).expect("no data");
+            assert_ne!(hash3, vec);
+            let reinit_dataset = vm3.reinit_dataset(dataset3.clone());
+            assert!(reinit_dataset.is_ok());
+            let hash5 = vm3.calculate_hash(input.as_bytes()).expect("no data");
+            assert_ne!(hash4, vec);
+            assert_eq!(hash4, hash5);
 
-        let cache4 = RandomXCache::new(flags, key.as_bytes()).unwrap();
-        let dataset4 = RandomXDataset::new(flags, cache4.clone(), 0).unwrap();
-        let vm4 = RandomXVM::new(flags2, Some(cache4), Some(dataset4.clone())).unwrap();
-        let hash6 = vm3.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash5, hash6);
+            let cache4 = RandomXCache::new(flags, key.as_bytes()).unwrap();
+            let dataset4 = RandomXDataset::new(flags, cache4.clone(), 0).unwrap();
+            let vm4 = RandomXVM::new(flags2, Some(cache4), Some(dataset4.clone())).unwrap();
+            let hash6 = vm3.calculate_hash(input.as_bytes()).expect("no data");
+            assert_eq!(hash5, hash6);
 
-        drop(dataset3);
-        drop(dataset4);
-        drop(cache1);
-        drop(cache2);
-        drop(cache3);
-        drop(vm1);
-        drop(vm2);
-        drop(vm3);
-        drop(vm4);
+            drop(dataset3);
+            drop(dataset4);
+            drop(cache1);
+            drop(cache2);
+            drop(cache3);
+            drop(vm1);
+            drop(vm2);
+            drop(vm3);
+            drop(vm4);
+        }
     }
 
     #[test]
     fn lib_calculate_hash_set() {
-        let flags = RandomXFlag::default();
         let key = "Key";
-        let inputs = vec!["Input".as_bytes(), "Input 2".as_bytes(), "Inputs 3".as_bytes()];
-        let cache = RandomXCache::new(flags, key.as_bytes()).unwrap();
-        let vm = RandomXVM::new(flags, Some(cache.clone()), None).unwrap();
-        let hashes = vm.calculate_hash_set(inputs.as_slice()).expect("no data");
-        assert_eq!(inputs.len(), hashes.len());
-        let mut prev_hash = Vec::new();
-        for (i, hash) in hashes.into_iter().enumerate() {
-            let vec = vec![0u8; hash.len()];
-            assert_ne!(hash, vec);
-            assert_ne!(hash, prev_hash);
-            let compare = vm.calculate_hash(inputs[i]).unwrap(); // sanity check
-            assert_eq!(hash, compare);
-            prev_hash = hash;
+        let inputs = ["Input".as_bytes(), "Input 2".as_bytes(), "Inputs 3".as_bytes()];
+
+        for flags in [
+            RandomXFlag::get_recommended_flags(),
+            RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2,
+        ] {
+            let cache = RandomXCache::new(flags, key.as_bytes()).unwrap();
+            let vm = RandomXVM::new(flags, Some(cache.clone()), None).unwrap();
+            let hashes = vm.calculate_hash_set(inputs.as_slice()).expect("no data");
+            assert_eq!(inputs.len(), hashes.len());
+            let mut prev_hash = Vec::new();
+            for (i, hash) in hashes.into_iter().enumerate() {
+                let vec = vec![0u8; hash.len()];
+                assert_ne!(hash, vec);
+                assert_ne!(hash, prev_hash);
+                let compare = vm.calculate_hash(inputs[i]).unwrap(); // sanity check
+                assert_eq!(hash, compare);
+                prev_hash = hash;
+            }
+            drop(cache);
+            drop(vm);
         }
-        drop(cache);
-        drop(vm);
     }
 
     #[test]
@@ -643,10 +720,13 @@ mod tests {
         let dataset = RandomXDataset::new(flags, cache.clone(), 0).unwrap();
         let vm = RandomXVM::new(flags, Some(cache.clone()), Some(dataset.clone())).unwrap();
         let hash = vm.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm);
         drop(dataset);
         drop(cache);
@@ -655,10 +735,13 @@ mod tests {
         let dataset1 = RandomXDataset::new(flags, cache1.clone(), 0).unwrap();
         let vm1 = RandomXVM::new(flags, Some(cache1.clone()), Some(dataset1.clone())).unwrap();
         let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash1, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash1,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm1);
         drop(dataset1);
         drop(cache1);
@@ -675,10 +758,13 @@ mod tests {
         drop(dataset);
         drop(cache);
         let hash = vm.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm);
 
         let cache1 = RandomXCache::new(flags, key.as_bytes()).unwrap();
@@ -687,10 +773,13 @@ mod tests {
         drop(dataset1);
         drop(cache1);
         let hash1 = vm1.calculate_hash(input.as_bytes()).expect("no data");
-        assert_eq!(hash1, [
-            114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
-            172, 253, 155, 204, 111, 183, 213, 157, 155
-        ]);
+        assert_eq!(
+            hash1,
+            [
+                114, 81, 192, 5, 165, 242, 107, 100, 184, 77, 37, 129, 52, 203, 217, 227, 65, 83, 215, 213, 59, 71, 32,
+                172, 253, 155, 204, 111, 183, 213, 157, 155
+            ]
+        );
         drop(vm1);
     }
 
@@ -699,18 +788,22 @@ mod tests {
         let input = b"input";
         let key = b"key";
 
-        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_FULL_MEM;
-        let cache = RandomXCache::new(flags, key).unwrap();
-        let dataset = RandomXDataset::new(flags, cache, 0).unwrap();
-        let fast_vm = RandomXVM::new(flags, None, Some(dataset)).unwrap();
+        for flags in [
+            RandomXFlag::get_recommended_flags(),
+            RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2,
+        ] {
+            let full_flags = flags | RandomXFlag::FLAG_FULL_MEM;
+            let cache = RandomXCache::new(full_flags, key).unwrap();
+            let dataset = RandomXDataset::new(full_flags, cache, 0).unwrap();
+            let fast_vm = RandomXVM::new(full_flags, None, Some(dataset)).unwrap();
 
-        let flags = RandomXFlag::get_recommended_flags();
-        let cache = RandomXCache::new(flags, key).unwrap();
-        let light_vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+            let cache = RandomXCache::new(flags, key).unwrap();
+            let light_vm = RandomXVM::new(flags, Some(cache), None).unwrap();
 
-        let fast = fast_vm.calculate_hash(input).unwrap();
-        let light = light_vm.calculate_hash(input).unwrap();
-        assert_eq!(fast, light);
+            let fast = fast_vm.calculate_hash(input).unwrap();
+            let light = light_vm.calculate_hash(input).unwrap();
+            assert_eq!(fast, light);
+        }
     }
 
     #[test]
@@ -775,6 +868,116 @@ mod tests {
             let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
             let hash = vm.calculate_hash(input).unwrap();
             assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
+    fn test_vectors_fast_mode_v2() {
+        let key = b"test key 000";
+        let vectors = [
+            (
+                b"This is a test".as_slice(),
+                "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            ),
+            (
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf",
+            ),
+            (
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "4d6b063a1a603751d525f18a171336a4002f2f06df6c17e4b25fe17e17796e42",
+            ),
+        ];
+
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_FULL_MEM | RandomXFlag::FLAG_V2;
+        let cache = RandomXCache::new(flags, key).unwrap();
+        let dataset = RandomXDataset::new(flags, cache, 0).unwrap();
+        let vm = RandomXVM::new(flags, None, Some(dataset)).unwrap();
+
+        for (input, expected) in vectors {
+            let hash = vm.calculate_hash(input).unwrap();
+            assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
+    fn test_vectors_light_mode_v2() {
+        let vectors = [
+            (
+                b"test key 000",
+                b"This is a test".as_slice(),
+                "22ec6b861b3eb23686b2efbad69513c967ecfce80983df66c9c5b4fbfb4cdb6f",
+            ),
+            (
+                b"test key 000",
+                b"Lorem ipsum dolor sit amet".as_slice(),
+                "9e2c772c12fd48f93c14c97fdc89d556264d9100597023f44d9163e279012ecf",
+            ),
+            (
+                b"test key 000",
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "4d6b063a1a603751d525f18a171336a4002f2f06df6c17e4b25fe17e17796e42",
+            ),
+            (
+                b"test key 001",
+                b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+                "97024134686ce27d362ea8d86d8ef16483ac272abdabd46ef13359400777fe5e",
+            ),
+            (
+                b"test key 001",
+                hex::decode("0b0b98bea7e805e0010a2126d287a2a0cc833d312cb786385a7c2f9de69d25537f584a9bc9977b00000000666fd8753bf61a8631f12984e3fd44f4014eca629276817b56f32e9b68bd82f416")
+                    .unwrap()
+                    .leak(),
+                "c8e92c5f7c1946fecf06bc382b92e3111da38ee3e6a5ad90704e1a9d8aaf6e76",
+            ),
+        ];
+
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+        for (key, input, expected) in vectors {
+            let cache = RandomXCache::new(flags, key).unwrap();
+            let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+            let hash = vm.calculate_hash(input).unwrap();
+            assert_eq!(hex::decode(expected).unwrap(), hash);
+        }
+    }
+
+    #[test]
+    fn randomx_hash_set_v2_matches_single_hashes() {
+        let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+        let key = b"test key 000";
+        let inputs = vec![
+            b"This is a test".as_slice(),
+            b"Lorem ipsum dolor sit amet".as_slice(),
+            b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua".as_slice(),
+        ];
+
+        let cache = RandomXCache::new(flags, key).unwrap();
+        let vm = RandomXVM::new(flags, Some(cache), None).unwrap();
+        let hashes = vm.calculate_hash_set(inputs.as_slice()).unwrap();
+
+        assert_eq!(hashes.len(), inputs.len());
+        for (input, hash) in inputs.into_iter().zip(hashes.into_iter()) {
+            assert_eq!(hash, vm.calculate_hash(input).unwrap());
+        }
+    }
+
+    #[test]
+    fn dataset_start_offset_initializes_requested_range() {
+        let key = b"test key 000";
+        let start = RandomXDataset::count().unwrap() - 4;
+
+        for flags in [
+            RandomXFlag::get_recommended_flags(),
+            RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2,
+        ] {
+            let full_cache = RandomXCache::new(flags, key).unwrap();
+            let full_dataset = RandomXDataset::new(flags, full_cache, 0).unwrap();
+            let expected = full_dataset.item_range(start, 2).unwrap();
+            drop(full_dataset);
+
+            let partial_cache = RandomXCache::new(flags, key).unwrap();
+            let partial_dataset = RandomXDataset::new(flags, partial_cache, start).unwrap();
+            assert_eq!(partial_dataset.item_range(start, 2).unwrap(), expected);
         }
     }
 }
