@@ -5,6 +5,29 @@
 
 > Rust bindings to the RandomX proof-of-work (Pow) system
 
+## RandomX v2.0 Notes
+
+Opt into the upstream v2 algorithm by adding `RandomXFlag::FLAG_V2` when you build caches and VMs.
+
+```rust
+use randomx_rs::{RandomXCache, RandomXFlag, RandomXVM};
+
+let flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2;
+let cache = RandomXCache::new(flags, b"test key 000")?;
+let vm = RandomXVM::new(flags, Some(cache), None)?;
+let hash = vm.calculate_hash(b"This is a test")?;
+```
+
+You can also inspect the upstream-owned cache bytes directly:
+
+```rust
+use randomx_rs::{RandomXCache, RandomXFlag};
+
+let cache = RandomXCache::new(RandomXFlag::get_recommended_flags(), b"test key 000")?;
+let cache_memory = cache.memory()?;
+assert!(!cache_memory.is_empty());
+```
+
 ## Build Dependencies
 
 This repo makes use of git submodules.
@@ -23,8 +46,21 @@ fatal: Needed a single revision
 Unable to find current revision in submodule path 'RandomX'
 ```
 
-you might want to see if there is a `RandomX` folder in the source tree. (On case insensitive systems, like OsX and Windows, it might
-even be `randomx`). Deleting this folder and repeating the commands above should resolve the issue.
+you might want to see if there is a `RandomX` folder in the source tree. (On case insensitive systems, like OsX and Windows, it might even be `randomx`). Deleting this folder and repeating the commands above should resolve the issue.
+
+## Build Behavior
+
+`build.rs` only passes upstream `ARCH=native` when `HOST == TARGET`, which keeps same-machine builds optimized without leaking native host settings into cross builds. If you need an explicit upstream `ARCH` value, set `RANDOMX_RS_ARCH` before invoking Cargo.
+
+Examples:
+
+```bash
+# Same-machine override
+RANDOMX_RS_ARCH=native cargo build
+
+# Cross-builds stay portable by default
+cargo build --target=aarch64-linux-android
+```
 
 ### Mac
 

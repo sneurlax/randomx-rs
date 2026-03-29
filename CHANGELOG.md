@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.5.0](https://github.com/tari-project/randomx-rs/compare/v1.4.0...v1.5.0) (2026-03-31)
+### Feature
+
+* vendor upstream RandomX `v2.0` and expose `RandomXFlag::FLAG_V2`
+* add safe access to upstream cache memory through `RandomXCache::memory`
+* keep cross-target builds portable by default, with `RANDOMX_RS_ARCH` for explicit overrides
+
 ## [1.4.0](https://github.com/tari-project/randomx-rs/compare/v1.3.2...v1.4.0) (2025-05-21)
 ### Feature
 
